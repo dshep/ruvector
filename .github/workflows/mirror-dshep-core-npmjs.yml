@@ -1,9 +1,9 @@
 name: Mirror @dshep/ruvector-core to npmjs
 
-# Copies one published @dshep/ruvector-core version, with its five
-# @dshep/ruvector-core-<platform> packages, from GitHub Packages to the public
-# npm registry, so a host with no @dshep registry line and no token installs
-# the engine. Each package is the GitHub Packages tarball with only its
+# Copies one published @dshep/ruvector-core version, with the
+# @dshep/ruvector-core-<platform> packages it names, from GitHub Packages to
+# the public npm registry, so a host with no @dshep registry line and no token
+# installs the engine. Each package is the GitHub Packages tarball with only its
 # publishConfig pointed at npmjs: the engine binaries are byte for byte the
 # published ones. Platform packages go first, then the main package, so the
 # main package never names a platform package npmjs does not have yet.
@@ -39,6 +39,37 @@ jobs:
         with:
           node-version: '20'
 
+      # The platform packages are the ones the main package names. The list is
+      # written to a file by a command of its own, so a failed check stops the
+      # job before anything is published.
+      - name: List the platform packages
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-${RUN_TAG#dshep-core-v}}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ledgerdb\.[0-9]+$ ]]; then
+            echo "not a ledgerdb engine version: '$VERSION'"; exit 1
+          fi
+          W="$RUNNER_TEMP/mirror"
+          mkdir -p "$W"
+          printf '%s\n' '@dshep:registry=https://npm.pkg.github.com' '//npm.pkg.github.com/:_authToken=${GH_PACKAGES_TOKEN}' > "$W/from.npmrc"
+          npm view "@dshep/ruvector-core@$VERSION" optionalDependencies --json --userconfig "$W/from.npmrc" > "$W/platforms.json"
+          node -e '
+            const text = require("fs").readFileSync(process.argv[1], "utf8").trim();
+            const want = process.argv[2];
+            const d = text ? JSON.parse(text) : {};
+            const names = Object.keys(d).sort();
+            if (names.length === 0) { console.error("the main package names no platform package"); process.exit(1); }
+            for (const n of names) {
+              if (!n.startsWith("@dshep/ruvector-core-") || d[n] !== want) { console.error(`unexpected platform entry ${n}@${d[n]}`); process.exit(1); }
+            }
+            console.log(names.join("\n"));' "$W/platforms.json" "$VERSION" > "$W/platforms.txt"
+          cat "$W/platforms.txt"
+
       - name: Copy the packages to npmjs
         shell: bash
         env:
@@ -53,25 +84,11 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${INPUT_VERSION:-${RUN_TAG#dshep-core-v}}"
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ledgerdb\.[0-9]+$ ]]; then
-            echo "not a ledgerdb engine version: '$VERSION'"; exit 1
-          fi
           W="$RUNNER_TEMP/mirror"
-          mkdir -p "$W"
-          printf '%s\n' '@dshep:registry=https://npm.pkg.github.com' '//npm.pkg.github.com/:_authToken=${GH_PACKAGES_TOKEN}' > "$W/from.npmrc"
           printf '%s\n' '@dshep:registry=https://registry.npmjs.org' '//registry.npmjs.org/:_authToken=${NPM_TOKEN}' > "$W/to.npmrc"
 
           MAIN='@dshep/ruvector-core'
-          npm view "$MAIN@$VERSION" optionalDependencies --json --userconfig "$W/from.npmrc" > "$W/platforms.json"
-          mapfile -t PLATFORMS < <(node -e '
-            const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-            const want = process.argv[2];
-            const names = Object.keys(d).sort();
-            if (names.length !== 5) { console.error(`expected 5 platform packages, got ${names.length}`); process.exit(1); }
-            for (const n of names) {
-              if (!n.startsWith("@dshep/ruvector-core-") || d[n] !== want) { console.error(`unexpected platform entry ${n}@${d[n]}`); process.exit(1); }
-              console.log(n);
-            }' "$W/platforms.json" "$VERSION")
+          mapfile -t PLATFORMS < "$W/platforms.txt"
 
           mirror() {
             local name="$1" dir found rc
@@ -101,7 +118,7 @@ jobs:
           for name in "${PLATFORMS[@]}"; do mirror "$name"; done
           mirror "$MAIN"
 
-      - name: Check an anonymous host sees the version
+      - name: Check an anonymous host sees every package
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -110,6 +127,16 @@ jobs:
           set -euo pipefail
           VERSION="${INPUT_VERSION:-${RUN_TAG#dshep-core-v}}"
           EMPTY="$RUNNER_TEMP/empty.npmrc"; : > "$EMPTY"
-          got="$(npm view "@dshep/ruvector-core@$VERSION" version --registry https://registry.npmjs.org --userconfig "$EMPTY")"
-          test "$got" = "$VERSION" || { echo "npmjs answered '$got' for $VERSION"; exit 1; }
-          echo "npmjs serves @dshep/ruvector-core@$VERSION to a host with no token"
+          mapfile -t NAMES < "$RUNNER_TEMP/mirror/platforms.txt"
+          # npmjs shows a new version some minutes after it took it, so ask again
+          # for up to ten minutes in all before calling it missing.
+          DEADLINE=$((SECONDS + 600))
+          for name in "${NAMES[@]}" '@dshep/ruvector-core'; do
+            until got="$(npm view "$name@$VERSION" version --registry https://registry.npmjs.org --userconfig "$EMPTY" 2>"$RUNNER_TEMP/check.err")" && [ "$got" = "$VERSION" ]; do
+              if [ "$SECONDS" -ge "$DEADLINE" ]; then
+                echo "npmjs answered '$got' for $name@$VERSION:"; cat "$RUNNER_TEMP/check.err"; exit 1
+              fi
+              sleep 15
+            done
+            echo "npmjs serves $name@$VERSION to a host with no token"
+          done
