@@ -139,9 +139,9 @@ impl VectorStorage {
             return Err(no_vector_store(&path_buf, "the file does not exist"));
         }
         let key = pool_key(&path_buf)?;
-        // Opened as the caller spelled it, so a refusal names that path.
-        Self::open_handle(key, dimensions, true, |_| {
-            let backend = ReadOnlyBackend::open(&path_buf)?;
+        // A refusal names the path as the caller spelled it.
+        Self::open_handle(key, dimensions, true, |key| {
+            let backend = ReadOnlyBackend::open(key, &path_buf)?;
             if redb::StorageBackend::len(&backend)? == 0 {
                 return Err(no_vector_store(&path_buf, "the file is empty"));
             }

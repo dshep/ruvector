@@ -51,6 +51,10 @@ index.d.ts
 # (v3 emits no v2-style loader), which published an empty 0.1.6 (#516)
 !npm/packages/sona/index.js
 !npm/packages/sona/index.d.ts
+# @dshep/ruvector-core likewise: its loader and typings are written by hand,
+# and the assembler packs them from the checkout
+!npm/packages/dshep-core/index.js
+!npm/packages/dshep-core/index.d.ts
 # @ruvector/gnn likewise: build-gnn.yml's publish job never runs napi build,
 # so the loader must be committed or the tarball ships without it
 !crates/ruvector-gnn-node/index.js

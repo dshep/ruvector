@@ -44,11 +44,11 @@ pub(super) fn lock_held_error() -> RuvectorError {
 
 impl ReadOnlyBackend {
     /// Open `path` read-only under a shared lock. A missing file is an error
-    /// naming the path; nothing is created.
-    pub(super) fn open(path: &Path) -> Result<Self> {
+    /// naming it `shown_as`; nothing is created.
+    pub(super) fn open(path: &Path, shown_as: &Path) -> Result<Self> {
         let file = OpenOptions::new().read(true).open(path).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
-                super::no_vector_store(path, "the file does not exist")
+                super::no_vector_store(shown_as, "the file does not exist")
             } else {
                 RuvectorError::IoError(e)
             }
@@ -84,6 +84,17 @@ impl ReadOnlyBackend {
         }
         let n = ((file_valid - offset) as usize).min(buf.len());
         read_exact_at(&self.file, &mut buf[..n], offset)
+    }
+}
+
+/// Unlock rather than leave it to the file's close: a child process that is
+/// being started shares the open file until it runs its program, and Windows
+/// may release a closed file's lock late. Either would refuse a writer that
+/// opens at once.
+impl Drop for ReadOnlyBackend {
+    fn drop(&mut self) {
+        // A failure leaves the release to the close that follows.
+        let _ = self.file.unlock();
     }
 }
 
@@ -211,7 +222,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("f");
         std::fs::write(&path, bytes).unwrap();
-        let backend = ReadOnlyBackend::open(&path).unwrap();
+        let backend = ReadOnlyBackend::open(&path, &path).unwrap();
         (dir, backend)
     }
 
@@ -284,7 +295,7 @@ mod tests {
     fn a_missing_file_is_refused_with_its_path() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("absent").join("f");
-        let err = ReadOnlyBackend::open(&path).unwrap_err().to_string();
+        let err = ReadOnlyBackend::open(&path, &path).unwrap_err().to_string();
         assert!(err.contains(&path.display().to_string()), "{err}");
         assert!(!dir.path().join("absent").exists());
     }
