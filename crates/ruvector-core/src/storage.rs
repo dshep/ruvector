@@ -32,6 +32,22 @@ const CONFIG_TABLE: TableDefinition<&str, &str> = TableDefinition::new("config")
 /// Key used to store database configuration in CONFIG_TABLE
 const DB_CONFIG_KEY: &str = "__ruvector_db_config__";
 
+#[cfg(feature = "storage")]
+mod read_only_backend;
+
+#[cfg(feature = "storage")]
+use read_only_backend::ReadOnlyBackend;
+
+/// The error every write on a read-only storage returns.
+const READ_ONLY_MESSAGE: &str = "the database is open read-only";
+
+/// The pooled database of one path and the mode every handle on it has.
+struct PoolEntry {
+    db: Weak<Database>,
+    /// Opened through the read-only backend, under a shared lock.
+    read_only: bool,
+}
+
 /// Per-path guard around the pooled database handle.
 ///
 /// The `Weak` (rather than a strong `Arc`) is what stops an erased-and-recreated
@@ -40,12 +56,14 @@ const DB_CONFIG_KEY: &str = "__ruvector_db_config__";
 /// database both happen while this guard is held, so a close (redb's final write
 /// transaction, fsync, and file-lock release, all of which run in
 /// `Database::drop`) is never observed half-finished by a concurrent open.
-type PathSlot = Mutex<Option<Weak<Database>>>;
+type PathSlot = Mutex<Option<PoolEntry>>;
 
 // Global database connection pool to allow multiple VectorDB instances
 // to share the same underlying database file. The global lock only guards the
 // map itself; the slow work happens under the per-path slot lock so an fsync on
-// one path never blocks opens of unrelated paths.
+// one path never blocks opens of unrelated paths. Handles share a database only
+// with handles of the same mode: a read-only open never shares a writable
+// database, and a writable open never shares a read-only one.
 static DB_POOL: Lazy<Mutex<HashMap<PathBuf, Arc<PathSlot>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -61,6 +79,8 @@ pub struct VectorStorage {
     pooled: Option<Pooled>,
     path: PathBuf,
     dimensions: usize,
+    /// Refuses every write. Set by `open_read_only`.
+    read_only: bool,
 }
 
 impl VectorStorage {
@@ -69,6 +89,13 @@ impl VectorStorage {
     /// This method uses a global connection pool to allow multiple VectorDB
     /// instances to share the same underlying database file, fixing the
     /// "Database already open. Cannot acquire lock" error.
+    ///
+    /// An existing file's tables are created only when one is missing, so no
+    /// transaction is committed when they all exist; redb still rewrites its
+    /// header on open and close, so the modification time changes. A file
+    /// this process holds read-only is refused with "Database already open.
+    /// Cannot acquire lock. (this process holds the file in the other mode)"
+    /// until those handles drop.
     pub fn new<P: AsRef<Path>>(path: P, dimensions: usize) -> Result<Self> {
         // SECURITY: Validate path to prevent directory traversal attacks
         let path_ref = path.as_ref();
@@ -82,57 +109,58 @@ impl VectorStorage {
             }
         }
 
-        // Convert to absolute path first, then validate
-        let path_buf = if path_ref.is_absolute() {
-            path_ref.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| RuvectorError::InvalidPath(format!("Failed to get cwd: {}", e)))?
-                .join(path_ref)
-        };
+        let path_buf = resolve_path(path_ref)?;
+        let key = pool_key(&path_buf)?;
+        Self::open_handle(key, dimensions, false, |key| {
+            let db = Database::create(key)?;
+            create_missing_tables(&db)?;
+            Ok(db)
+        })
+    }
 
-        // SECURITY: Check for path traversal attempts (e.g., "../../../etc/passwd")
-        // Only reject paths that contain ".." components trying to escape
-        let path_str = path_ref.to_string_lossy();
-        if path_str.contains("..") {
-            // Verify the resolved path doesn't escape intended boundaries
-            // For absolute paths, we allow them as-is (user explicitly specified)
-            // For relative paths with "..", check they don't escape cwd
-            if !path_ref.is_absolute() {
-                if let Ok(cwd) = std::env::current_dir() {
-                    // Normalize the path by resolving .. components
-                    let mut normalized = cwd.clone();
-                    for component in path_ref.components() {
-                        match component {
-                            std::path::Component::ParentDir => {
-                                if !normalized.pop() || !normalized.starts_with(&cwd) {
-                                    return Err(RuvectorError::InvalidPath(
-                                        "Path traversal attempt detected".to_string(),
-                                    ));
-                                }
-                            }
-                            std::path::Component::Normal(c) => normalized.push(c),
-                            _ => {}
-                        }
-                    }
-                }
-            }
+    /// Open an existing vector storage read-only. Nothing it does reaches the
+    /// file: redb's own header writes stay in memory, and every write method
+    /// fails with "the database is open read-only".
+    ///
+    /// Takes a shared lock: read-only opens from other processes coexist, and
+    /// one is refused with "Database already open. Cannot acquire lock." while
+    /// a writer holds the file, as a writer is while a reader holds it. In this
+    /// process, read-only opens of one file share one database, and a file this
+    /// process holds writable is refused with the same error followed by " (this
+    /// process holds the file in the other mode)" until those handles drop. A
+    /// file that does not exist, is empty, or lacks the vectors or metadata
+    /// table is refused with "no vector store at <path>: …"; nothing is
+    /// created. A file without the config table opens: it was written before
+    /// that table existed.
+    pub fn open_read_only<P: AsRef<Path>>(path: P, dimensions: usize) -> Result<Self> {
+        let path_buf = resolve_path(path.as_ref())?;
+        let folder = path_buf.parent().map(Path::try_exists);
+        if matches!(folder, Some(Ok(false))) {
+            return Err(no_vector_store(&path_buf, "the file does not exist"));
         }
+        let key = pool_key(&path_buf)?;
+        // A refusal names the path as the caller spelled it.
+        Self::open_handle(key, dimensions, true, |key| {
+            let backend = ReadOnlyBackend::open(key, &path_buf)?;
+            if redb::StorageBackend::len(&backend)? == 0 {
+                return Err(no_vector_store(&path_buf, "the file is empty"));
+            }
+            let db = redb::Builder::new().create_with_backend(backend)?;
+            if vector_tables_missing(&db.begin_read()?)? {
+                return Err(no_vector_store(&path_buf, "the file has no vector tables"));
+            }
+            Ok(db)
+        })
+    }
 
-        // The database may not exist yet, so canonicalize its existing parent
-        // before using the path as a pool key. This also resolves symlinked
-        // directories and redundant components to the same redb file.
-        let parent = path_buf
-            .parent()
-            .ok_or_else(|| RuvectorError::InvalidPath("Database path has no parent".to_string()))?;
-        let file_name = path_buf.file_name().ok_or_else(|| {
-            RuvectorError::InvalidPath("Database path has no file name".to_string())
-        })?;
-        let path_buf = parent
-            .canonicalize()
-            .map_err(|e| RuvectorError::InvalidPath(format!("Failed to resolve directory: {}", e)))?
-            .join(file_name);
-
+    /// A handle on the database pooled under `key` in this mode, opened by
+    /// `open` when the pool holds none.
+    fn open_handle(
+        path_buf: PathBuf,
+        dimensions: usize,
+        read_only: bool,
+        open: impl FnOnce(&Path) -> Result<Database>,
+    ) -> Result<Self> {
         // Claim this path's slot. Slot handles are only ever cloned while the
         // pool lock is held, which is what makes the reference-count check in
         // `release_slot_if_unused` sound.
@@ -141,7 +169,7 @@ impl VectorStorage {
             Arc::clone(pool.entry(path_buf.clone()).or_default())
         };
 
-        let db = match Self::open_pooled(&slot, &path_buf) {
+        let db = match Self::open_pooled(&slot, read_only, || open(&path_buf)) {
             Ok(db) => db,
             Err(e) => {
                 // Nothing was pooled, so this slot may now be garbage.
@@ -154,33 +182,41 @@ impl VectorStorage {
             pooled: Some(Pooled { db, slot }),
             path: path_buf,
             dimensions,
+            read_only,
         })
     }
 
     /// Reuse this path's pooled database, or open a fresh one under its guard.
-    fn open_pooled(slot: &Arc<PathSlot>, path: &Path) -> Result<Arc<Database>> {
+    ///
+    /// A live database of the other mode refuses the open before `open` runs,
+    /// so before the file is touched. The guard also covers every close, so a
+    /// database whose last handle has dropped is never seen here.
+    fn open_pooled(
+        slot: &Arc<PathSlot>,
+        read_only: bool,
+        open: impl FnOnce() -> Result<Database>,
+    ) -> Result<Arc<Database>> {
         let mut guard = slot.lock();
 
-        if let Some(existing_db) = guard.as_ref().and_then(Weak::upgrade) {
-            // Reuse existing database connection
-            return Ok(existing_db);
+        if let Some(entry) = guard.as_ref() {
+            if let Some(existing_db) = entry.db.upgrade() {
+                if entry.read_only != read_only {
+                    return Err(held_in_other_mode_error());
+                }
+                // Reuse existing database connection
+                return Ok(existing_db);
+            }
         }
 
-        // Create new database and publish it to the pool. On any failure below,
-        // `new_db` is dropped before `guard`, so the file lock is released while
-        // the slot is still held.
-        let new_db = Arc::new(Database::create(path)?);
+        // Open a new database and publish it to the pool. When `open` fails it
+        // has dropped its database by the time it returns, so the file lock is
+        // released while the slot is still held.
+        let new_db = Arc::new(open()?);
 
-        // Initialize tables
-        let write_txn = new_db.begin_write()?;
-        {
-            let _ = write_txn.open_table(VECTORS_TABLE)?;
-            let _ = write_txn.open_table(METADATA_TABLE)?;
-            let _ = write_txn.open_table(CONFIG_TABLE)?;
-        }
-        write_txn.commit()?;
-
-        *guard = Some(Arc::downgrade(&new_db));
+        *guard = Some(PoolEntry {
+            db: Arc::downgrade(&new_db),
+            read_only,
+        });
         Ok(new_db)
     }
 
@@ -215,8 +251,21 @@ impl VectorStorage {
             .db
     }
 
+    /// Whether this storage refuses writes.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn refuse_if_read_only(&self) -> Result<()> {
+        if self.read_only {
+            return Err(RuvectorError::StorageError(READ_ONLY_MESSAGE.to_string()));
+        }
+        Ok(())
+    }
+
     /// Insert a vector entry
     pub fn insert(&self, entry: &VectorEntry) -> Result<VectorId> {
+        self.refuse_if_read_only()?;
         if entry.vector.len() != self.dimensions {
             return Err(RuvectorError::DimensionMismatch {
                 expected: self.dimensions,
@@ -254,6 +303,7 @@ impl VectorStorage {
 
     /// Insert multiple vectors in a batch
     pub fn insert_batch(&self, entries: &[VectorEntry]) -> Result<Vec<VectorId>> {
+        self.refuse_if_read_only()?;
         let write_txn = self.db().begin_write()?;
         let mut ids = Vec::with_capacity(entries.len());
 
@@ -328,6 +378,7 @@ impl VectorStorage {
 
     /// Delete a vector by ID
     pub fn delete(&self, id: &str) -> Result<bool> {
+        self.refuse_if_read_only()?;
         let write_txn = self.db().begin_write()?;
         let deleted;
 
@@ -372,6 +423,7 @@ impl VectorStorage {
 
     /// Save database configuration to persistent storage
     pub fn save_config(&self, options: &DbOptions) -> Result<()> {
+        self.refuse_if_read_only()?;
         let config_json = serde_json::to_string(options)
             .map_err(|e| RuvectorError::SerializationError(e.to_string()))?;
 
@@ -411,6 +463,7 @@ impl VectorStorage {
     /// caller can delete without deleting the data it describes is not a
     /// safety property. See [`AgenticDB::with_embedding_provider`](crate::AgenticDB::with_embedding_provider).
     pub fn save_config_value(&self, key: &str, value: &str) -> Result<()> {
+        self.refuse_if_read_only()?;
         let write_txn = self.db().begin_write()?;
         {
             let mut table = write_txn.open_table(CONFIG_TABLE)?;
@@ -434,6 +487,119 @@ impl VectorStorage {
     /// Get the stored dimensions
     pub fn dimensions(&self) -> usize {
         self.dimensions
+    }
+}
+
+/// The absolute path of a storage file, as the caller spelled it.
+fn resolve_path(path_ref: &Path) -> Result<PathBuf> {
+    // Convert to absolute path first, then validate
+    let path_buf = if path_ref.is_absolute() {
+        path_ref.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| RuvectorError::InvalidPath(format!("Failed to get cwd: {}", e)))?
+            .join(path_ref)
+    };
+
+    // SECURITY: Check for path traversal attempts (e.g., "../../../etc/passwd")
+    // Only reject paths that contain ".." components trying to escape
+    let path_str = path_ref.to_string_lossy();
+    if path_str.contains("..") {
+        // Verify the resolved path doesn't escape intended boundaries
+        // For absolute paths, we allow them as-is (user explicitly specified)
+        // For relative paths with "..", check they don't escape cwd
+        if !path_ref.is_absolute() {
+            if let Ok(cwd) = std::env::current_dir() {
+                // Normalize the path by resolving .. components
+                let mut normalized = cwd.clone();
+                for component in path_ref.components() {
+                    match component {
+                        std::path::Component::ParentDir => {
+                            if !normalized.pop() || !normalized.starts_with(&cwd) {
+                                return Err(RuvectorError::InvalidPath(
+                                    "Path traversal attempt detected".to_string(),
+                                ));
+                            }
+                        }
+                        std::path::Component::Normal(c) => normalized.push(c),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(path_buf)
+}
+
+/// The key a storage file is pooled under.
+fn pool_key(path_buf: &Path) -> Result<PathBuf> {
+    // The database may not exist yet, so canonicalize its existing parent
+    // before using the path as a pool key. This also resolves symlinked
+    // directories and redundant components to the same redb file.
+    let parent = path_buf
+        .parent()
+        .ok_or_else(|| RuvectorError::InvalidPath("Database path has no parent".to_string()))?;
+    let file_name = path_buf
+        .file_name()
+        .ok_or_else(|| RuvectorError::InvalidPath("Database path has no file name".to_string()))?;
+    let key = parent
+        .canonicalize()
+        .map_err(|e| RuvectorError::InvalidPath(format!("Failed to resolve directory: {}", e)))?
+        .join(file_name);
+    Ok(key)
+}
+
+/// The refusal of an open in one mode while this process holds the file in
+/// the other. It keeps redb's lock text, which callers match, and says the
+/// holder is this process; a refusal by another process's lock has redb's
+/// text alone.
+fn held_in_other_mode_error() -> RuvectorError {
+    RuvectorError::DatabaseError(format!(
+        "{} (this process holds the file in the other mode)",
+        redb::DatabaseError::DatabaseAlreadyOpen
+    ))
+}
+
+/// The refusal of a read-only open of a file that holds no vector store.
+/// Its message contains the phrase "no vector store at", which callers match.
+pub(crate) fn no_vector_store(path: &Path, why: &str) -> RuvectorError {
+    RuvectorError::StorageError(format!("no vector store at {}: {}", path.display(), why))
+}
+
+/// Whether the vectors or metadata table is missing: a file lacking either
+/// holds no vector store. The config table is not required, because stores
+/// written before it existed have none.
+fn vector_tables_missing(read_txn: &redb::ReadTransaction) -> Result<bool> {
+    Ok(table_missing(read_txn, VECTORS_TABLE)? || table_missing(read_txn, METADATA_TABLE)?)
+}
+
+/// Create the three tables in one commit, only when one is missing, so
+/// opening an existing store commits nothing.
+fn create_missing_tables(db: &Database) -> Result<()> {
+    let read_txn = db.begin_read()?;
+    let missing = vector_tables_missing(&read_txn)? || table_missing(&read_txn, CONFIG_TABLE)?;
+    drop(read_txn);
+    if missing {
+        let write_txn = db.begin_write()?;
+        {
+            let _ = write_txn.open_table(VECTORS_TABLE)?;
+            let _ = write_txn.open_table(METADATA_TABLE)?;
+            let _ = write_txn.open_table(CONFIG_TABLE)?;
+        }
+        write_txn.commit()?;
+    }
+    Ok(())
+}
+
+fn table_missing<K: redb::Key + 'static, V: redb::Value + 'static>(
+    read_txn: &redb::ReadTransaction,
+    table: TableDefinition<K, V>,
+) -> Result<bool> {
+    match read_txn.open_table(table) {
+        Ok(_) => Ok(false),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(true),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -765,5 +931,91 @@ mod tests {
              handle; last error: {:?}",
             last_error.lock().as_deref()
         );
+    }
+
+    #[test]
+    fn a_reader_racing_the_last_writers_drop_opens_or_is_told_who_holds_the_file() {
+        use std::sync::Barrier;
+
+        // A reader that saw a half-finished close would get redb's lock text
+        // alone, or read a file the writer is still flushing.
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("mode-race.db");
+        for i in 0..40 {
+            let writer = VectorStorage::new(&db_path, 3).expect("writer");
+            writer
+                .insert(&VectorEntry {
+                    id: Some(format!("v{i}")),
+                    vector: vec![1.0, 2.0, 3.0],
+                    metadata: None,
+                })
+                .expect("insert");
+            let barrier = Arc::new(Barrier::new(2));
+            let dropper = {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    drop(writer);
+                })
+            };
+            barrier.wait();
+            match VectorStorage::open_read_only(&db_path, 3) {
+                Ok(reader) => assert_eq!(reader.len().unwrap(), i + 1),
+                Err(e) => assert_eq!(e.to_string(), held_in_other_mode_error().to_string()),
+            }
+            dropper.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn racing_opens_of_both_modes_never_hold_the_file_together() {
+        use std::sync::Barrier;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("both-modes.db");
+        drop(VectorStorage::new(&db_path, 3).expect("create"));
+        for _ in 0..40 {
+            let barrier = Arc::new(Barrier::new(2));
+            let open = |read_only: bool| {
+                let (barrier, path) = (Arc::clone(&barrier), db_path.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if read_only {
+                        VectorStorage::open_read_only(&path, 3)
+                    } else {
+                        VectorStorage::new(&path, 3)
+                    }
+                })
+            };
+            let (reader, writer) = (open(true), open(false));
+            // Both results are held here, so a handle that opened is still alive.
+            let results = [reader.join().unwrap(), writer.join().unwrap()];
+            let refused: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+            assert_eq!(refused.len(), 1, "one mode opens and the other is refused");
+            assert_eq!(
+                refused[0].to_string(),
+                held_in_other_mode_error().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_open_leaves_the_entry_and_the_last_drop_reaps_it() -> Result<()> {
+        let dir = tempdir().unwrap();
+        // The pool is keyed on the canonical folder, which a temporary folder's
+        // own path is not on every system.
+        let db_path = dir.path().canonicalize().unwrap().join("refused.db");
+        let writer = VectorStorage::new(&db_path, 3)?;
+        assert!(VectorStorage::open_read_only(&db_path, 3).is_err());
+        assert!(DB_POOL.lock().contains_key(&db_path));
+        assert_eq!(VectorStorage::new(&db_path, 3)?.len()?, 0);
+        drop(writer);
+        assert!(!DB_POOL.lock().contains_key(&db_path));
+
+        // A read-only open that fails on the file itself leaves no entry either.
+        let absent = db_path.with_file_name("absent.db");
+        assert!(VectorStorage::open_read_only(&absent, 3).is_err());
+        assert!(!DB_POOL.lock().contains_key(&absent));
+        Ok(())
     }
 }
